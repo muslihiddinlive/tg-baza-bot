@@ -21,3 +21,7 @@ services:
         sync: false
       - key: SESSION_STRING
         sync: false
+      - key: SECRET_WORD
+        sync: false
+      - key: ALLOWED_PHONES
+        sync: false

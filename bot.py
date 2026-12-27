@@ -7,12 +7,15 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Message
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telethon import TelegramClient, types
 from telethon.sessions import StringSession
 
 TOKEN = os.environ["BOT_TOKEN"]
 GROUP_ID = int(os.environ["GROUP_ID"])
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").replace(" ", "").split(",") if x}
+SECRET = os.getenv("SECRET_WORD", "")
+PHONES = {re.sub(r"\D", "", p) for p in os.getenv("ALLOWED_PHONES", "").split(",")} - {""}
 TZ = timezone(timedelta(hours=5))  # Toshkent
 PAGE = 8
 ICON = {"rasm": "🖼", "video": "🎬", "fayl": "📄", "havola": "🔗", "audio": "🎵",
@@ -24,6 +27,8 @@ items: dict[int, Item] = {}  # xotiradagi ro'yxat (DB yo'q)
 topics: dict[int, str] = {1: "General"}
 status = ""  # yuklanish holati
 queries: dict[int, str] = {}
+asking: set[int] = set()  # raqami kutilayotganlar
+pending: dict[tuple, list] = {}  # topic tanlanishini kutayotgan xabarlar
 
 
 def norm(s: str) -> str:
@@ -52,7 +57,12 @@ async def index_live(m: Message):
     parent = m.reply_to_message
     if parent and parent.forum_topic_created:
         topics.setdefault(tid, parent.forum_topic_created.name)
+    item = parse(m, m.message_id, tid)
+    if item:
+        items[item.id] = item
 
+
+def parse(m: Message, mid: int, tid: int):
     kind, media = "matn", None
     for attr, k in (("photo", "rasm"), ("video", "video"), ("video_note", "video"),
                     ("animation", "video"), ("voice", "ovoz"), ("audio", "audio"),
@@ -62,7 +72,7 @@ async def index_live(m: Message):
             break
     text = m.text or m.caption or ""
     if not media and not text:
-        return
+        return None
     links = []
     for e in m.entities or m.caption_entities or []:
         if e.type == "url":
@@ -71,7 +81,7 @@ async def index_live(m: Message):
             links.append(e.url)
     filename = getattr(media, "file_name", None)
     day = m.date.astimezone(TZ).strftime("%Y-%m-%d")
-    items[m.message_id] = row(m.message_id, tid, kind, filename, text, links, day)
+    return row(mid, tid, kind, filename, text, links, day)
 
 
 # ---------- guruh tarixini yuklash (shaxsiy sessiya orqali) ----------
@@ -191,7 +201,8 @@ async def start(m: Message):
         "So‘z yoki harflarni yozing.\n\nFiltrlar (birga yozsa bo‘ladi):\n"
         "tur:rasm | video | fayl | havola | audio | ovoz | matn\n"
         'topic:"nomi"\nsana:2026-03 yoki sana:2026-03-15\nid:1234\n\n'
-        "/topics — topiclar\n/last — oxirgilar\n\n/reload — guruhni qayta o‘qish")
+        "/topics — topiclar\n/last — oxirgilar\n\n/reload — guruhni qayta o‘qish\n\n"
+        "Saqlash: fayl yuboring yoki forward qiling. Matn/havola uchun boshiga + qo‘ying.")
 
 
 @router.message(private, Command("topics"))
@@ -200,6 +211,45 @@ async def topics_cmd(m: Message):
     kb = [[Btn(text=f"📁 {name} ({n[tid]})", callback_data=f"t:{tid}")]
           for tid, name in sorted(topics.items(), key=lambda t: t[1])[:90]]
     await m.answer("Topiclar:" if kb else "Hali topic yo‘q.", reply_markup=Kb(inline_keyboard=kb))
+
+
+# ---------- boshqa joylardan qo'shish ----------
+@router.message(private, F.forward_origin | F.photo | F.video | F.video_note | F.animation
+                | F.voice | F.audio | F.sticker | F.document | F.text.startswith("+"))
+async def add_ask(m: Message):
+    key = str(m.media_group_id or m.message_id)
+    batch = pending.setdefault((m.from_user.id, key), [])
+    batch.append(m)
+    if len(batch) > 1:  # albom: tugmalar bir marta chiqadi
+        return
+    kb = [[Btn(text=f"📁 {name}", callback_data=f"a:{key}:{tid}")]
+          for tid, name in sorted(topics.items(), key=lambda t: t[1])[:90]]
+    await m.reply("Qaysi topicga saqlay?", reply_markup=Kb(inline_keyboard=kb))
+
+
+async def add_save(c: CallbackQuery, bot: Bot, key: str, tid: int):
+    batch = pending.pop((c.from_user.id, key), None)
+    if not batch:
+        return await c.answer("Eskirgan, qaytadan yuboring.", show_alert=True)
+    batch.sort(key=lambda m: m.message_id)
+    first, thread = batch[0], None if tid == 1 else tid
+    try:
+        if first.text and first.text.startswith("+") and not first.forward_origin:
+            sent = await bot.send_message(GROUP_ID, first.text[1:].strip() or "+", message_thread_id=thread)
+            new_ids = [sent.message_id]
+            batch = [sent]
+        else:
+            copies = await bot.copy_messages(
+                GROUP_ID, first.chat.id, [m.message_id for m in batch], message_thread_id=thread)
+            new_ids = [x.message_id for x in copies]
+    except TelegramBadRequest as e:
+        return await c.answer(f"Saqlanmadi: {e.message}"[:200], show_alert=True)
+    for m, mid in zip(batch, new_ids):
+        item = parse(m, mid, tid)
+        if item:
+            items[mid] = item
+    await c.message.edit_text(f"✅ Saqlandi: {topics.get(tid, tid)} ({len(new_ids)} ta)")
+    await c.answer()
 
 
 @router.message(private, F.text)
@@ -212,8 +262,10 @@ async def search(m: Message):
 
 @router.callback_query(F.from_user.id.in_(ALLOWED))
 async def click(c: CallbackQuery, bot: Bot):
-    kind, val = c.data.split(":")
+    kind, val, *rest = c.data.split(":")
     uid = c.from_user.id
+    if kind == "a":
+        return await add_save(c, bot, val, int(rest[0]))
     if kind == "g":
         try:
             await bot.copy_message(uid, GROUP_ID, int(val))
@@ -232,6 +284,30 @@ async def click(c: CallbackQuery, bot: Bot):
     else:
         return await c.answer("Qayta qidiring.")
     await c.answer()
+
+
+# ---------- kalit so'z + telefon raqam bilan kirish ----------
+@router.message(F.chat.type == "private", ~F.from_user.id.in_(ALLOWED),
+                F.text.func(lambda t: bool(SECRET) and norm(t.strip()) == norm(SECRET)))
+async def secret(m: Message):
+    asking.add(m.from_user.id)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="📱 Raqamimni ulashish", request_contact=True)]],
+        resize_keyboard=True, one_time_keyboard=True)
+    await m.answer("Raqamingizni ulashing.", reply_markup=kb)
+
+
+@router.message(F.chat.type == "private", ~F.from_user.id.in_(ALLOWED), F.contact,
+                F.from_user.id.in_(asking))
+async def contact(m: Message):
+    uid = m.from_user.id
+    asking.discard(uid)
+    phone = re.sub(r"\D", "", m.contact.phone_number)
+    if m.contact.user_id != uid or phone not in PHONES:
+        logging.warning("Rad etildi: %s", uid)
+        return await m.answer("❌", reply_markup=ReplyKeyboardRemove())
+    ALLOWED.add(uid)
+    await m.answer("✅ Ruxsat berildi. /help", reply_markup=ReplyKeyboardRemove())
 
 
 # ---------- begonalar: faqat o'z xabari qaytadi ----------
