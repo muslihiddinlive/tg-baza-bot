@@ -13,8 +13,6 @@ services:
         sync: false
       - key: GROUP_ID
         sync: false
-      - key: DATABASE_URL
-        sync: false
       - key: ALLOWED_IDS
         sync: false
       - key: API_ID

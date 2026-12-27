@@ -1,7 +1,7 @@
 import asyncio, logging, os, re, shlex
+from collections import Counter, namedtuple
 from datetime import timedelta, timezone
 
-import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -13,15 +13,16 @@ from telethon.sessions import StringSession
 TOKEN = os.environ["BOT_TOKEN"]
 GROUP_ID = int(os.environ["GROUP_ID"])
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").replace(" ", "").split(",") if x}
-DB_URL = os.environ["DATABASE_URL"].split("?")[0]
 TZ = timezone(timedelta(hours=5))  # Toshkent
 PAGE = 8
 ICON = {"rasm": "🖼", "video": "🎬", "fayl": "📄", "havola": "🔗", "audio": "🎵",
         "ovoz": "🎤", "stiker": "🧩", "matn": "💬"}
-URL_RE = re.compile(r"(https?://|www\.|t\.me/)\S+", re.I)
 
 router = Router()
-db: asyncpg.Pool
+Item = namedtuple("Item", "id topic kind name day search has_link")
+items: dict[int, Item] = {}  # xotiradagi ro'yxat (DB yo'q)
+topics: dict[int, str] = {1: "General"}
+status = ""  # yuklanish holati
 queries: dict[int, str] = {}
 
 
@@ -29,23 +30,12 @@ def norm(s: str) -> str:
     return re.sub(r"['’‘ʻʼ`]", "", s.lower())
 
 
-async def save(rows):
-    await db.executemany(
-        """INSERT INTO items VALUES($1,$2,$3,$4,$5,$6,$7)
-        ON CONFLICT(id) DO UPDATE SET topic_id=$2, kind=$3, name=$4, day=$5, search=$6, has_link=$7""",
-        rows)
-
-
-async def save_topic(tid, name):
-    await db.execute("INSERT INTO topics VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET name=$2", tid, name)
-
-
 def row(mid, topic, kind, filename, text, links, day):
     if kind == "matn" and links:
         kind = "havola"
     name = filename or " ".join(text.split())[:60] or (links[0] if links else kind)
     search = norm(" ".join([filename or "", text, *links]))
-    return (mid, topic, kind, name, day, search, bool(links))
+    return Item(mid, topic, kind, name, day, search, bool(links))
 
 
 # ---------- guruhdagi yangi xabarlar ----------
@@ -54,12 +44,14 @@ def row(mid, topic, kind, filename, text, links, day):
 async def index_live(m: Message):
     tid = m.message_thread_id if m.is_topic_message else 1
     if m.forum_topic_created:
-        return await save_topic(m.message_thread_id, m.forum_topic_created.name)
+        topics[m.message_thread_id] = m.forum_topic_created.name
+        return
     if m.forum_topic_edited and m.forum_topic_edited.name:
-        return await save_topic(tid, m.forum_topic_edited.name)
+        topics[tid] = m.forum_topic_edited.name
+        return
     parent = m.reply_to_message
     if parent and parent.forum_topic_created:
-        await save_topic(tid, parent.forum_topic_created.name)
+        topics.setdefault(tid, parent.forum_topic_created.name)
 
     kind, media = "matn", None
     for attr, k in (("photo", "rasm"), ("video", "video"), ("video_note", "video"),
@@ -79,15 +71,15 @@ async def index_live(m: Message):
             links.append(e.url)
     filename = getattr(media, "file_name", None)
     day = m.date.astimezone(TZ).strftime("%Y-%m-%d")
-    await save([row(m.message_id, tid, kind, filename, text, links, day)])
+    items[m.message_id] = row(m.message_id, tid, kind, filename, text, links, day)
 
 
-# ---------- eski xabarlarni import qilish (shaxsiy sessiya orqali) ----------
+# ---------- guruh tarixini yuklash (shaxsiy sessiya orqali) ----------
 private = (F.chat.type == "private") & F.from_user.id.in_(ALLOWED)
 import_lock = asyncio.Lock()
 
 
-async def import_history():
+async def load_history():
     client = TelegramClient(StringSession(os.environ["SESSION_STRING"]),
                             int(os.environ["API_ID"]), os.environ["API_HASH"])
     await client.connect()
@@ -95,15 +87,15 @@ async def import_history():
         if not await client.is_user_authorized():
             raise RuntimeError("SESSION_STRING yaroqsiz, qaytadan oling.")
         await client.get_dialogs()  # guruhni keshga olish
-        rows, count = [], 0
+        found = {}
         async for x in client.iter_messages(GROUP_ID, reverse=True):
             r = x.reply_to
             tid = (r.reply_to_top_id or r.reply_to_msg_id) if r and getattr(r, "forum_topic", False) else 1
             if isinstance(x, types.MessageService):
                 if isinstance(x.action, types.MessageActionTopicCreate):
-                    await save_topic(x.id, x.action.title)
+                    topics[x.id] = x.action.title
                 elif isinstance(x.action, types.MessageActionTopicEdit) and x.action.title:
-                    await save_topic(tid, x.action.title)
+                    topics[tid] = x.action.title
                 continue
             kind, media = "matn", False
             if x.media and not isinstance(x.media, types.MessageMediaWebPage):
@@ -121,77 +113,68 @@ async def import_history():
                      if isinstance(e, (types.MessageEntityUrl, types.MessageEntityTextUrl))]
             filename = x.file.name if media else None
             day = x.date.astimezone(TZ).strftime("%Y-%m-%d")
-            rows.append(row(x.id, tid, kind, filename, text, links, day))
-            if len(rows) == 500:
-                await save(rows)
-                count, rows = count + 500, []
-        if rows:
-            await save(rows)
-        return count + len(rows)
+            found[x.id] = row(x.id, tid, kind, filename, text, links, day)
+        last = max(found, default=0)
+        found.update({k: v for k, v in items.items() if k > last})  # yuklash paytida kelganlar
+        items.clear()
+        items.update(found)
     finally:
         await client.disconnect()
 
 
-@router.message(private, Command("import"))
-async def import_cmd(m: Message):
-    if import_lock.locked():
-        return await m.answer("Import allaqachon ketyapti.")
+async def reload():
+    global status
     async with import_lock:
-        await m.answer("⏳ Import boshlandi...")
+        status = "⏳ Yuklanmoqda, natija hali to‘liq emas."
         try:
-            n = await import_history()
+            await load_history()
+            status = ""
         except Exception as e:
-            logging.exception("import")
-            return await m.answer(f"❌ Xato: {e}"[:500])
-        await m.answer(f"✅ Import tugadi: {n} ta yozuv.")
+            logging.exception("yuklash")
+            status = f"❌ Yuklash xatosi: {e}"[:300]
+
+
+@router.message(private, Command("reload"))
+async def reload_cmd(m: Message):
+    if import_lock.locked():
+        return await m.answer("Yuklash allaqachon ketyapti.")
+    await m.answer("⏳ Qayta yuklanmoqda...")
+    await reload()
+    await m.answer(status or f"✅ {len(items)} ta yozuv.")
 
 
 # ---------- qidiruv ----------
-def like(s):
-    return "%" + s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-
-
-def build(q):
-    where, args = ["TRUE"], []
-
-    def add(cond, val):
-        args.append(val)
-        where.append(cond.replace("?", f"${len(args)}"))
-
+def find(q):
     try:
         words = shlex.split(re.sub("[“”«»]", '"', q.replace("'", "ʼ")))
     except ValueError:
         words = q.split()
+    found = list(items.values())
     for w in words:
         key, sep, val = w.partition(":")
-        key = key.lower()
-        if sep and key == "tur":
-            if val.lower() == "havola":
-                where.append("has_link")
-            else:
-                add("kind = ?", val.lower())
-        elif sep and key == "topic":
-            add("topic_id IN (SELECT id FROM topics WHERE "
-                "translate(lower(name), $$'’‘ʻʼ`$$, '') LIKE ?)", like(norm(val)))
-        elif sep and key == "tid" and val.isdigit():
-            add("topic_id = ?", int(val))
-        elif sep and key == "sana":
-            add("day LIKE ?", val + "%")
-        elif sep and key == "id" and val.isdigit():
-            add("id = ?", int(val))
+        key = key.lower() if sep else ""
+        if key == "tur":
+            v = val.lower()
+            ok = lambda i: i.has_link if v == "havola" else i.kind == v
+        elif key == "topic":
+            ok = lambda i: norm(val) in norm(topics.get(i.topic, ""))
+        elif key == "tid":
+            ok = lambda i: str(i.topic) == val
+        elif key == "sana":
+            ok = lambda i: i.day.startswith(val)
+        elif key == "id":
+            ok = lambda i: str(i.id) == val
         else:
-            add("search LIKE ?", like(norm(w)))
-    return " AND ".join(where), args
+            ok = lambda i: norm(w) in i.search
+        found = [i for i in found if ok(i)]
+    return sorted(found, key=lambda i: i.id, reverse=True)
 
 
-async def results(q, page):
-    where, args = build(q)
-    total = await db.fetchval(f"SELECT count(*) FROM items WHERE {where}", *args)
-    found = await db.fetch(
-        f"SELECT id,kind,name,day FROM items WHERE {where} ORDER BY id DESC "
-        f"LIMIT {PAGE} OFFSET {page * PAGE}", *args)
-    kb = [[Btn(text=f"{ICON.get(r['kind'], '•')} {r['name'][:45]} · {r['day']}",
-               callback_data=f"g:{r['id']}")] for r in found]
+def results(q, page):
+    found = find(q)
+    total = len(found)
+    kb = [[Btn(text=f"{ICON.get(i.kind, '•')} {i.name[:45]} · {i.day}", callback_data=f"g:{i.id}")]
+          for i in found[page * PAGE:(page + 1) * PAGE]]
     nav = []
     if page:
         nav.append(Btn(text="⬅️", callback_data=f"p:{page - 1}"))
@@ -199,7 +182,7 @@ async def results(q, page):
         nav.append(Btn(text="➡️", callback_data=f"p:{page + 1}"))
     if nav:
         kb.append(nav)
-    return f"Topildi: {total} (sahifa {page + 1})", Kb(inline_keyboard=kb)
+    return f"{status}\nTopildi: {total} (sahifa {page + 1})".strip(), Kb(inline_keyboard=kb)
 
 
 @router.message(private, Command("start", "help"))
@@ -208,15 +191,14 @@ async def start(m: Message):
         "So‘z yoki harflarni yozing.\n\nFiltrlar (birga yozsa bo‘ladi):\n"
         "tur:rasm | video | fayl | havola | audio | ovoz | matn\n"
         'topic:"nomi"\nsana:2026-03 yoki sana:2026-03-15\nid:1234\n\n'
-        "/topics — topiclar\n/last — oxirgilar\n\n/import — eski xabarlarni yuklash")
+        "/topics — topiclar\n/last — oxirgilar\n\n/reload — guruhni qayta o‘qish")
 
 
 @router.message(private, Command("topics"))
 async def topics_cmd(m: Message):
-    rows = await db.fetch(
-        "SELECT t.id, t.name, count(i.id) n FROM topics t LEFT JOIN items i ON i.topic_id=t.id "
-        "GROUP BY t.id ORDER BY t.name LIMIT 90")
-    kb = [[Btn(text=f"📁 {r['name']} ({r['n']})", callback_data=f"t:{r['id']}")] for r in rows]
+    n = Counter(i.topic for i in items.values())
+    kb = [[Btn(text=f"📁 {name} ({n[tid]})", callback_data=f"t:{tid}")]
+          for tid, name in sorted(topics.items(), key=lambda t: t[1])[:90]]
     await m.answer("Topiclar:" if kb else "Hali topic yo‘q.", reply_markup=Kb(inline_keyboard=kb))
 
 
@@ -224,7 +206,7 @@ async def topics_cmd(m: Message):
 async def search(m: Message):
     q = "" if m.text == "/last" else m.text
     queries[m.from_user.id] = q
-    text, kb = await results(q, 0)
+    text, kb = results(q, 0)
     await m.answer(text, reply_markup=kb)
 
 
@@ -238,14 +220,14 @@ async def click(c: CallbackQuery, bot: Bot):
         except TelegramBadRequest as e:
             if "not found" in e.message.lower() and "message" in e.message.lower():
                 if "chat not found" not in e.message.lower():
-                    await db.execute("DELETE FROM items WHERE id=$1", int(val))
+                    items.pop(int(val), None)
             return await c.answer(f"Yuborilmadi: {e.message}"[:200], show_alert=True)
     elif kind == "t":
         queries[uid] = f"tid:{val}"
-        text, kb = await results(queries[uid], 0)
+        text, kb = results(queries[uid], 0)
         await bot.send_message(uid, text, reply_markup=kb)
     elif uid in queries:
-        text, kb = await results(queries[uid], int(val))
+        text, kb = results(queries[uid], int(val))
         await c.message.edit_text(text, reply_markup=kb)
     else:
         return await c.answer("Qayta qidiring.")
@@ -267,23 +249,14 @@ async def health(_):
 
 
 async def main():
-    global db
     logging.basicConfig(level=logging.INFO)
-    db = await asyncpg.create_pool(
-        DB_URL, ssl="require", min_size=0, max_size=4,
-        statement_cache_size=0, max_inactive_connection_lifetime=60)
-    await db.execute("""
-        CREATE TABLE IF NOT EXISTS items(id BIGINT PRIMARY KEY, topic_id BIGINT, kind TEXT,
-            name TEXT, day TEXT, search TEXT, has_link BOOLEAN);
-        CREATE TABLE IF NOT EXISTS topics(id BIGINT PRIMARY KEY, name TEXT);
-        INSERT INTO topics VALUES(1,'General') ON CONFLICT DO NOTHING;""")
-
     app = web.Application()  # Render port + UptimeRobot uchun
     app.router.add_get("/", health)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
 
+    task = asyncio.create_task(reload())  # tarixni fonda yuklash
     dp = Dispatcher()
     dp.include_router(router)
     await dp.start_polling(Bot(TOKEN))
