@@ -7,15 +7,15 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Message
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telethon import TelegramClient, types
 from telethon.sessions import StringSession
 
 TOKEN = os.environ["BOT_TOKEN"]
 GROUP_ID = int(os.environ["GROUP_ID"])
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").replace(" ", "").split(",") if x}
-SECRET = os.getenv("SECRET_WORD", "")
-PHONES = {re.sub(r"\D", "", p) for p in os.getenv("ALLOWED_PHONES", "").split(",")} - {""}
+GUESTS: set[int] = set()  # faqat fayl yuklay oladi
+BAZA_TOPIC = "🔐 Baza"
+cache = {"last": 0}  # indeksdagi oxirgi xabar
 TZ = timezone(timedelta(hours=5))  # Toshkent
 PAGE = 8
 ICON = {"rasm": "🖼", "video": "🎬", "fayl": "📄", "havola": "🔗", "audio": "🎵",
@@ -27,7 +27,6 @@ items: dict[int, Item] = {}  # xotiradagi ro'yxat (DB yo'q)
 topics: dict[int, str] = {1: "General"}
 status = ""  # yuklanish holati
 queries: dict[int, str] = {}
-asking: set[int] = set()  # raqami kutilayotganlar
 pending: dict[tuple, list] = {}  # topic tanlanishini kutayotgan xabarlar
 
 
@@ -89,6 +88,10 @@ private = (F.chat.type == "private") & F.from_user.id.in_(ALLOWED)
 import_lock = asyncio.Lock()
 
 
+async def load_index(client):
+    pass
+
+
 async def load_history():
     client = TelegramClient(StringSession(os.environ["SESSION_STRING"]),
                             int(os.environ["API_ID"]), os.environ["API_HASH"])
@@ -98,7 +101,8 @@ async def load_history():
             raise RuntimeError("SESSION_STRING yaroqsiz, qaytadan oling.")
         await client.get_dialogs()  # guruhni keshga olish
         found = {}
-        async for x in client.iter_messages(GROUP_ID, reverse=True):
+        await load_index(client)
+        async for x in client.iter_messages(GROUP_ID, reverse=True, min_id=cache["last"]):
             r = x.reply_to
             tid = (r.reply_to_top_id or r.reply_to_msg_id) if r and getattr(r, "forum_topic", False) else 1
             if isinstance(x, types.MessageService):
@@ -126,7 +130,8 @@ async def load_history():
             found[x.id] = row(x.id, tid, kind, filename, text, links, day)
         last = max(found, default=0)
         found.update({k: v for k, v in items.items() if k > last})  # yuklash paytida kelganlar
-        items.clear()
+        if not cache["last"]:
+            items.clear()
         items.update(found)
     finally:
         await client.disconnect()
@@ -286,28 +291,37 @@ async def click(c: CallbackQuery, bot: Bot):
     await c.answer()
 
 
-# ---------- kalit so'z + telefon raqam bilan kirish ----------
-@router.message(F.chat.type == "private", ~F.from_user.id.in_(ALLOWED),
-                F.text.func(lambda t: bool(SECRET) and norm(t.strip()) == norm(SECRET)))
-async def secret(m: Message):
-    asking.add(m.from_user.id)
-    kb = ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="📱 Raqamimni ulashish", request_contact=True)]],
-        resize_keyboard=True, one_time_keyboard=True)
-    await m.answer("Raqamingizni ulashing.", reply_markup=kb)
+# ---------- mehmonlar: faqat fayl yuklash ----------
+guest = (F.chat.type == "private") & F.from_user.id.in_(GUESTS)
 
 
-@router.message(F.chat.type == "private", ~F.from_user.id.in_(ALLOWED), F.contact,
-                F.from_user.id.in_(asking))
-async def contact(m: Message):
-    uid = m.from_user.id
-    asking.discard(uid)
-    phone = re.sub(r"\D", "", m.contact.phone_number)
-    if m.contact.user_id != uid or phone not in PHONES:
-        logging.warning("Rad etildi: %s", uid)
-        return await m.answer("❌", reply_markup=ReplyKeyboardRemove())
-    ALLOWED.add(uid)
-    await m.answer("✅ Ruxsat berildi. /help", reply_markup=ReplyKeyboardRemove())
+def guest_topics():
+    return sorted(((t, n) for t, n in topics.items() if n != BAZA_TOPIC), key=lambda t: t[1])[:90]
+
+
+@router.message(guest, F.photo | F.video | F.video_note | F.animation
+                | F.voice | F.audio | F.sticker | F.document)
+async def guest_file(m: Message):
+    key = str(m.media_group_id or m.message_id)
+    batch = pending.setdefault((m.from_user.id, key), [])
+    batch.append(m)
+    if len(batch) > 1:
+        return
+    kb = [[Btn(text=name, callback_data=f"a:{key}:{tid}")] for tid, name in guest_topics()]
+    await m.reply("Qaysi topicga saqlay?", reply_markup=Kb(inline_keyboard=kb))
+
+
+@router.message(guest)
+async def guest_other(m: Message):
+    await m.answer("Faqat fayl yuborishingiz mumkin.")
+
+
+@router.callback_query(F.from_user.id.in_(GUESTS), F.data.startswith("a:"))
+async def guest_save(c: CallbackQuery, bot: Bot):
+    _, key, tid = c.data.split(":")
+    if int(tid) not in dict(guest_topics()):
+        return await c.answer("Bu topic mavjud emas.", show_alert=True)
+    await add_save(c, bot, key, int(tid))
 
 
 # ---------- begonalar: faqat o'z xabari qaytadi ----------

@@ -1,10 +1,12 @@
 """Kalitlar va shifrlangan baza. Ishga tushirish: python vault.py"""
-import asyncio, base64, hashlib, json, logging, os, re, secrets, time
+import asyncio, base64, hashlib, json, logging, os, re, secrets, time, zlib
 from datetime import datetime
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
+from telethon.tl.types import InputMessagesFilterPinned
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton as Btn,
                            InlineKeyboardMarkup as Kb, InputMediaDocument, KeyboardButton,
                            Message, ReplyKeyboardMarkup, ReplyKeyboardRemove)
@@ -37,16 +39,44 @@ def canon(s):
     return re.sub(r"[’‘ʻʼ`]", "'", s.strip())
 
 
-# ---------- baza ----------
+# ---------- baza va indeks ----------
+IDX_NAME = "index.enc"
+idx_msg = None
+idx_hash = b""
+db_ids: set[int] = set()
 original_load = bot.load_history
+
+
+async def load_index(client):
+    """Ishga tushishda qadalgan indeksni o'qiydi. /reload esa to'liq qayta o'qiydi."""
+    global idx_msg
+    bot.cache["last"] = 0
+    if ready:
+        return
+    async for msg in client.iter_messages(bot.GROUP_ID, filter=InputMessagesFilterPinned):
+        if not msg.file or msg.file.name != IDX_NAME:
+            continue
+        try:
+            raw = FERNET.decrypt(await client.download_media(msg, bytes))
+        except InvalidToken:
+            continue
+        idx = json.loads(zlib.decompress(raw))
+        for row in idx["items"]:
+            bot.items.setdefault(row[0], bot.Item(*row))
+        bot.topics.update({int(k): v for k, v in idx["topics"].items()})
+        bot.cache["last"] = idx["last"]
+        db_ids.update(idx["db"])
+        idx_msg = msg.id
+        return
 
 
 async def load_with_db():
     global db_msg, ready
     await original_load()
-    found = sorted((i.id for i in bot.items.values() if i.name == DB_NAME), reverse=True)
-    for mid in found:  # baza fayli qidiruvda ko'rinmasin
-        bot.items.pop(mid, None)
+    found = {i.id for i in bot.items.values() if i.name == DB_NAME} | db_ids
+    for mid, item in list(bot.items.items()):  # xizmat fayllari qidiruvda ko'rinmasin
+        if item.name in (DB_NAME, IDX_NAME):
+            bot.items.pop(mid)
     if ready:
         return
     if found:
@@ -55,39 +85,83 @@ async def load_with_db():
         await client.connect()
         try:
             await client.get_dialogs()
-            for mid in found:
+            bad = False
+            for mid in sorted(found, reverse=True):
                 msg = await client.get_messages(bot.GROUP_ID, ids=mid)
+                if not msg:
+                    continue
                 try:
                     data.update(json.loads(FERNET.decrypt(await client.download_media(msg, bytes))))
                     db_msg = mid
                     break
                 except InvalidToken:
-                    continue
-            else:
-                raise RuntimeError("Baza ochilmadi: DB_KEY noto‘g‘ri.")
+                    bad = True
+            if bad and not db_msg:
+                raise RuntimeError("Baza ochilmadi: DB_KEY noto'g'ri.")
         finally:
             await client.disconnect()
-    bot.ALLOWED.update(r["uid"] for r in data["used"].values() if r["active"])
+    bot.GUESTS.update(r["uid"] for r in data["used"].values() if r["active"])
     ready = True
 
 
+bot.load_index = load_index
 bot.load_history = load_with_db
+
+
+async def baza_topic():
+    tid = next((t for t, n in bot.topics.items() if n == TOPIC), None)
+    if not tid:
+        tid = (await tg.create_forum_topic(bot.GROUP_ID, TOPIC)).message_thread_id
+        bot.topics[tid] = TOPIC
+    return tid
+
+
+async def put(mid, name, blob, pin=False):
+    """Xabarni yangilaydi; o'chirilgan bo'lsa yangisini yuboradi."""
+    file = BufferedInputFile(FERNET.encrypt(blob), name)
+    if mid:
+        try:
+            await tg.edit_message_media(media=InputMediaDocument(media=file),
+                                        chat_id=bot.GROUP_ID, message_id=mid)
+            return mid
+        except TelegramBadRequest as e:
+            if "not modified" in e.message:
+                return mid
+            if "not found" not in e.message:
+                raise
+    tid = await baza_topic()
+    try:
+        sent = await tg.send_document(bot.GROUP_ID, file, message_thread_id=tid)
+    except TelegramBadRequest as e:
+        if "thread not found" not in e.message:
+            raise
+        bot.topics.pop(tid, None)
+        sent = await tg.send_document(bot.GROUP_ID, file, message_thread_id=await baza_topic())
+    if pin:
+        try:
+            await tg.pin_chat_message(bot.GROUP_ID, sent.message_id, disable_notification=True)
+        except TelegramBadRequest as e:
+            logging.warning("Indeks qadalmadi: %s", e.message)
+    return sent.message_id
 
 
 async def save():
     global db_msg, dirty
     async with lock:
         dirty = False
-        file = BufferedInputFile(FERNET.encrypt(json.dumps(data).encode()), DB_NAME)
-        if db_msg:
-            await tg.edit_message_media(media=InputMediaDocument(media=file),
-                                        chat_id=bot.GROUP_ID, message_id=db_msg)
+        db_msg = await put(db_msg, DB_NAME, json.dumps(data).encode())
+
+
+async def save_index():
+    global idx_msg, idx_hash
+    async with lock:
+        raw = json.dumps({"last": max(bot.items, default=0), "db": [db_msg] if db_msg else [],
+                          "topics": bot.topics, "items": list(bot.items.values())}).encode()
+        digest = hashlib.sha256(raw).digest()
+        if digest == idx_hash:
             return
-        tid = next((t for t, n in bot.topics.items() if n == TOPIC), None)
-        if not tid:
-            tid = (await tg.create_forum_topic(bot.GROUP_ID, TOPIC)).message_thread_id
-            bot.topics[tid] = TOPIC
-        db_msg = (await tg.send_document(bot.GROUP_ID, file, message_thread_id=tid)).message_id
+        idx_msg = await put(idx_msg, IDX_NAME, zlib.compress(raw), pin=True)
+        idx_hash = digest
 
 
 async def saver():
@@ -100,6 +174,11 @@ async def saver():
             except Exception:
                 dirty = True
                 logging.exception("saqlash")
+        if ready and not bot.import_lock.locked():
+            try:
+                await save_index()
+            except Exception:
+                logging.exception("indeks")
 
 
 # ---------- kalit bilan kirganlarning harakati ----------
@@ -213,7 +292,7 @@ async def panel(c: CallbackQuery):
         r["active"] = False
         if r["uid"] not in OWNERS and not any(
                 x["active"] and x["uid"] == r["uid"] for x in data["used"].values()):
-            bot.ALLOWED.discard(r["uid"])
+            bot.GUESTS.discard(r["uid"])
         await save()
         return await show("🚫 Bekor qilindi.", MENU)
     if act == "k" and kid in data["keys"]:
@@ -232,7 +311,7 @@ async def panel(c: CallbackQuery):
 # ---------- begona kalit yuborsa ----------
 def key_filter(m: Message):
     uid = m.from_user.id
-    if not ready or not m.text or uid in bot.ALLOWED:
+    if not ready or not m.text or uid in bot.ALLOWED or uid in bot.GUESTS:
         return False
     recent = [t for t in tries.get(uid, []) if t > time.time() - 3600]
     tries[uid] = recent + [time.time()]
@@ -267,8 +346,8 @@ async def got_contact(m: Message):
         logging.exception("saqlash")
         data["keys"][kid] = data["used"].pop(kid)["key"]
         return await m.answer("Xato, keyinroq urinib ko‘ring.", reply_markup=ReplyKeyboardRemove())
-    bot.ALLOWED.add(u.id)
-    await m.answer("✅ Ruxsat berildi. /help", reply_markup=ReplyKeyboardRemove())
+    bot.GUESTS.add(u.id)
+    await m.answer("✅ Ruxsat berildi. Endi fayl yuboring.", reply_markup=ReplyKeyboardRemove())
     for owner in OWNERS:
         try:
             await tg.send_message(owner, f"🔔 Kalit ishlatildi: {u.full_name} ({u.id})")
