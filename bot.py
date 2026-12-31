@@ -6,6 +6,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 from aiogram.types import CallbackQuery, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Message
 from telethon import TelegramClient, types
 from telethon.sessions import StringSession
@@ -86,6 +87,10 @@ def parse(m: Message, mid: int, tid: int):
 # ---------- guruh tarixini yuklash (shaxsiy sessiya orqali) ----------
 private = (F.chat.type == "private") & F.from_user.id.in_(ALLOWED)
 import_lock = asyncio.Lock()
+
+
+def touch(uid):
+    pass
 
 
 async def load_index(client):
@@ -295,6 +300,10 @@ async def click(c: CallbackQuery, bot: Bot):
 guest = (F.chat.type == "private") & F.from_user.id.in_(GUESTS)
 
 
+DONE = "✅ Boʻldi"
+DONE_KB = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=DONE)]], resize_keyboard=True)
+
+
 def guest_topics():
     return sorted(((t, n) for t, n in topics.items() if n != BAZA_TOPIC), key=lambda t: t[1])[:90]
 
@@ -305,8 +314,11 @@ async def guest_file(m: Message):
     key = str(m.media_group_id or m.message_id)
     batch = pending.setdefault((m.from_user.id, key), [])
     batch.append(m)
+    touch(m.from_user.id)
     if len(batch) > 1:
         return
+    await m.answer("Yana fayl yuborishingiz mumkin. Tugatgach «Boʻldi»ni bosing. "
+                   "5 daqiqa faollik boʻlmasa, ruxsat oʻzi yopiladi.", reply_markup=DONE_KB)
     kb = [[Btn(text=name, callback_data=f"a:{key}:{tid}")] for tid, name in guest_topics()]
     await m.reply("Qaysi topicga saqlay?", reply_markup=Kb(inline_keyboard=kb))
 
@@ -321,6 +333,7 @@ async def guest_save(c: CallbackQuery, bot: Bot):
     _, key, tid = c.data.split(":")
     if int(tid) not in dict(guest_topics()):
         return await c.answer("Bu topic mavjud emas.", show_alert=True)
+    touch(c.from_user.id)
     await add_save(c, bot, key, int(tid))
 
 

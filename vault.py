@@ -308,6 +308,58 @@ async def panel(c: CallbackQuery):
     await show("Topilmadi.", MENU)
 
 
+# ---------- mehmon vaqti ----------
+LIMIT = 5 * 60
+
+
+def touch(uid):
+    global dirty
+    for r in data["used"].values():
+        if r["uid"] == uid and r["active"]:
+            r["until"] = time.time() + LIMIT
+            dirty = True
+
+
+bot.touch = touch
+
+
+async def revoke(uid, text):
+    global dirty
+    for r in data["used"].values():
+        if r["uid"] == uid:
+            r["active"] = False
+    bot.GUESTS.discard(uid)
+    lost = sum(len(bot.pending.pop(k)) for k in list(bot.pending) if k[0] == uid)
+    if lost:
+        text += f"\nTopic tanlanmagan {lost} ta fayl saqlanmadi."
+    dirty = True
+    try:
+        await save()
+    except Exception:
+        dirty = True
+        logging.exception("saqlash")
+    try:
+        await tg.send_message(uid, text, reply_markup=ReplyKeyboardRemove())
+    except Exception:
+        logging.warning("Mehmonga xabar bormadi: %s", uid)
+
+
+@router.message(F.chat.type == "private", F.from_user.id.in_(bot.GUESTS), F.text == bot.DONE)
+async def done(m: Message):
+    await revoke(m.from_user.id, "✅ Qabul qilindi. Ruxsat yopildi.")
+
+
+async def expirer():
+    while True:
+        await asyncio.sleep(5)
+        if not ready:
+            continue
+        late = {r["uid"] for r in data["used"].values()
+                if r["active"] and r.get("until", 0) < time.time()}
+        for uid in late:
+            await revoke(uid, "⏰ Vaqt tugadi, ruxsat avtomatik bekor qilindi.")
+
+
 # ---------- begona kalit yuborsa ----------
 def key_filter(m: Message):
     uid = m.from_user.id
@@ -339,7 +391,7 @@ async def got_contact(m: Message):
     key = data["keys"].pop(kid)
     data["used"][kid] = {"key": key, "at": now(), "uid": u.id, "name": u.full_name,
                          "user": u.username, "phone": m.contact.phone_number,
-                         "active": True, "log": []}
+                         "active": True, "log": [], "until": time.time() + LIMIT}
     try:
         await save()
     except Exception:
@@ -347,7 +399,7 @@ async def got_contact(m: Message):
         data["keys"][kid] = data["used"].pop(kid)["key"]
         return await m.answer("Xato, keyinroq urinib ko‘ring.", reply_markup=ReplyKeyboardRemove())
     bot.GUESTS.add(u.id)
-    await m.answer("✅ Ruxsat berildi. Endi fayl yuboring.", reply_markup=ReplyKeyboardRemove())
+    await m.answer("✅ Ruxsat berildi. 5 daqiqa ichida fayl yuboring.", reply_markup=ReplyKeyboardRemove())
     for owner in OWNERS:
         try:
             await tg.send_message(owner, f"🔔 Kalit ishlatildi: {u.full_name} ({u.id})")
@@ -369,7 +421,8 @@ async def main():
     dp.message.outer_middleware(track)
     dp.callback_query.outer_middleware(track)
     dp.include_routers(router, bot.router)  # avval vault
-    tasks = [asyncio.create_task(bot.reload()), asyncio.create_task(saver())]
+    tasks = [asyncio.create_task(bot.reload()), asyncio.create_task(saver()),
+             asyncio.create_task(expirer())]
     await dp.start_polling(tg)
 
 
